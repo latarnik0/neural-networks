@@ -1,121 +1,75 @@
-import csv
-import random
 from pathlib import Path
 import numpy as np
 import pandas as pd
 
 PROJECT_DIR = Path(__file__).resolve().parent
-DATA_PATH = PROJECT_DIR / "data/weather_type"
+DATA_PATH = PROJECT_DIR / "data" / "weather_type"
 SOURCE_CSV_PATH = DATA_PATH / "weather_classification_data.csv"
-TRAINING_SET_PATH = DATA_PATH / "Training" / "training_weather.csv"
-VALIDATION_SET_PATH = DATA_PATH / "Validation" / "validation_weather.csv"
-TESTING_SET_PATH = DATA_PATH / "Testing" / "testing_weather.csv"
+OUTPUT_NPZ_PATH = DATA_PATH / "weather_preprocessed.npz"
 
-TARGET_COLUMN = "Weather Type"
-IGNORED_COLUMNS = {TARGET_COLUMN}
+TARGET_COL = "Weather Type"
 TARGET_LABELS = ("Cloudy", "Rainy", "Snowy", "Sunny")
-CATEGORICAL_LABELS = {
-    "Cloud Cover": ("clear", "cloudy", "overcast", "partly cloudy"),
-    "Season": ("Autumn", "Spring", "Summer", "Winter"),
-    "Location": ("coastal", "inland", "mountain"),
-}
-
-ONE_HOT_CLOUD_COVER = {"clear": 0, "cloudy": 1, "overcast": 2, "partly cloudy": 3}
-ONE_HOT_SEASON = {"Autumn": 0, "Spring": 1, "Summer": 2, "Winter": 3}
-ONE_HOT_LOCATION = {"coastal": 0, "inland": 1, "mountain": 2}
-
-def clean_humidity_data():
-    df = pd.read_csv('weather_classification_data.csv')
-    df = df[df['Humidity'] < 101]
-    df.to_csv('weather_classification_data_cleaned.csv', index=False)
-
-def read_csv(path: Path):
-    with path.open(newline="") as f:
-        reader = csv.DictReader(f)
-        return reader.fieldnames, list(reader)
+CATEGORICAL_COLS = ["Cloud Cover", "Season", "Location"]
 
 
-def write_csv(path: Path, fieldnames, rows) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
+def stratified_split_indices(y: np.ndarray, val_ratio: float, test_ratio: float, seed: int):
+    rng = np.random.default_rng(seed)
+    train_idx, val_idx, test_idx = [], [], []
+
+    for label in range(len(TARGET_LABELS)):
+        idx = np.where(y == label)[0]
+        rng.shuffle(idx)
+        number_of_records__val = int(len(idx) * val_ratio)
+        number_of_records_test = int(len(idx) * test_ratio)
+
+        val_idx.extend(idx[:number_of_records__val])
+        test_idx.extend(idx[number_of_records__val : number_of_records__val + number_of_records_test])
+        train_idx.extend(idx[number_of_records__val + number_of_records_test :])
+
+    rng.shuffle(train_idx)
+    rng.shuffle(val_idx)
+    rng.shuffle(test_idx)
+    return np.array(train_idx), np.array(val_idx), np.array(test_idx)
 
 
-def split_by_class(rows, validation_set_ratio, test_set_ratio):
-    rows_by_class = {}
-    for row in rows:
-        rows_by_class.setdefault(row[TARGET_COLUMN], []).append(row)
+def run_preprocessing(val_ratio: float = 0.15, test_ratio: float = 0.15, seed: int = 37):
+    df = pd.read_csv(SOURCE_CSV_PATH)
+    df = df[df["Humidity"] <= 100].reset_index(drop=True)
 
-    training_rows = []
-    validation_rows = []
-    test_rows = []
-    for class_rows in rows_by_class.values():
-        random.shuffle(class_rows)
-        validation_count = int(len(class_rows) * validation_set_ratio)
-        test_count = int(len(class_rows) * test_set_ratio)
-        validation_end = validation_count + test_count
-        validation_rows.extend(class_rows[:validation_count])
-        test_rows.extend(class_rows[validation_count:validation_end])
-        training_rows.extend(class_rows[validation_end:])
-    return training_rows, validation_rows, test_rows
+    label_to_id = {label: i for i, label in enumerate(TARGET_LABELS)}
+    y = df[TARGET_COL].map(label_to_id).to_numpy(dtype=np.int64)
 
-
-def write_data_splits(validation_set_ratio, test_set_ratio, seed):
-    random.seed(seed)
-    fieldnames, rows = read_csv(SOURCE_CSV_PATH)
-    training_rows, validation_rows, test_rows = split_by_class(
-        rows, validation_set_ratio, test_set_ratio
-    )
-    write_csv(TRAINING_SET_PATH, fieldnames, training_rows)
-    write_csv(VALIDATION_SET_PATH, fieldnames, validation_rows)
-    write_csv(TESTING_SET_PATH, fieldnames, test_rows)
-
-
-def create_validation_set(validation_set_ratio: float = 0.15, seed: int = 37):
-    write_data_splits(validation_set_ratio, 0.15, seed)
-
-
-def create_test_set(test_set_ratio: float = 0.15, seed: int = 37):
-    write_data_splits(0.15, test_set_ratio, seed)
-
-
-def feature_value(name, value):
-    labels = CATEGORICAL_LABELS.get(name)
-    if labels is None:
-        return float(value)
-    return float(labels.index(value))
-
-
-def load_split(path: Path):
-    fieldnames, rows = read_csv(path)
-    feature_names = [name for name in fieldnames if name not in IGNORED_COLUMNS]
-    features = np.array(
-        [[feature_value(name, row[name]) for name in feature_names] for row in rows],
+    numeric_cols = [c for c in df.columns if c not in CATEGORICAL_COLS + [TARGET_COL]]
+    features_df = pd.get_dummies(
+        df.drop(columns=[TARGET_COL]),
+        columns=CATEGORICAL_COLS,
         dtype=np.float64,
     )
-    targets = np.array(
-        [TARGET_LABELS.index(row[TARGET_COLUMN]) for row in rows], dtype=np.int64
+
+    train_idx, val_idx, test_idx = stratified_split_indices(y, val_ratio, test_ratio, seed)
+    train_df = features_df.iloc[train_idx].copy()
+    val_df = features_df.iloc[val_idx].copy()
+    test_df = features_df.iloc[test_idx].copy()
+
+    mean = train_df[numeric_cols].mean()
+    std = train_df[numeric_cols].std().replace(0, 1.0)
+
+    for split_df in (train_df, val_df, test_df):
+        split_df[numeric_cols] = (split_df[numeric_cols] - mean) / std
+
+    OUTPUT_NPZ_PATH.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        OUTPUT_NPZ_PATH,
+        x_train=train_df.to_numpy(dtype=np.float64),
+        y_train=y[train_idx],
+        x_val=val_df.to_numpy(dtype=np.float64),
+        y_val=y[val_idx],
+        x_test=test_df.to_numpy(dtype=np.float64),
+        y_test=y[test_idx],
     )
-    return features, targets
-
-
-def data_preprocessing():
-    x_train, y_train = load_split(TRAINING_SET_PATH)
-    x_val, y_val = load_split(VALIDATION_SET_PATH)
-
-    x_min = x_train.min(axis=0)
-    x_max = x_train.max(axis=0)
-    span = x_max - x_min
-    span[span == 0] = 1.0
-
-    x_train = (x_train - x_min) / span
-    x_val = (x_val - x_min) / span
-    return x_train, y_train, x_val, y_val
+    print(f"Zapisano gotowe dane w: {OUTPUT_NPZ_PATH}")
+    print(f"Train: {train_df.shape}, Val: {val_df.shape}, Test: {test_df.shape}")
 
 
 if __name__ == "__main__":
-    clean_humidity_data()
-    create_validation_set()
-    create_test_set()
+    run_preprocessing()
